@@ -1,0 +1,1235 @@
+
+---
+title: "Bayesian Analysis of District-Level Rent Differences in Munich"
+author: "Jackson Kennedy, Arya Reiland, Sriharsha Silasagaram"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  cache = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6
+)
+
+set.seed(123)
+```
+
+# 1. Introduction
+
+The Munich rental market may exhibit substantial differences in rental prices across geographical districts. However, these differences may partly reflect variations in apartment characteristics, particularly apartment size.
+
+Furthermore, districts differ considerably in the number of rental observations available. Estimates based on districts with few observations may be less reliable and more variable than estimates from districts with larger samples.
+
+This project uses Bayesian hierarchical modelling to investigate geographical variation in Munich rental prices and the extent to which district-specific estimates are subject to shrinkage.
+
+The analysis addresses two main research questions:
+
+1. After controlling for apartment size, how large are the differences in rental prices across Munich districts?
+2. To what extent are estimates for districts with few observations pulled towards the overall citywide average?
+
+A hierarchical Bayesian model is appropriate because it allows information to be shared across districts while retaining district-specific estimates.
+
+# 2. Data preparation
+
+## 2.1 Load packages
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(brms)
+library(tidybayes)
+library(gamlss.data)
+library(bayesplot)
+library(posterior)
+library(knitr)
+library(patchwork)
+
+set.seed(123)
+```
+
+## 2.2 Load the Munich rental data
+
+```{r data}
+data("rent99", package = "gamlss.data")
+
+glimpse(rent99)
+```
+
+The analysis uses rental price, apartment size and district identification.
+
+```{r prepare-data}
+munich <- rent99 %>%
+  select(rent, area, district) %>%
+  drop_na() %>%
+  mutate(
+    district = droplevels(factor(district))
+  )
+
+# Centre apartment size
+mean_area <- mean(munich$area)
+
+munich <- munich %>%
+  mutate(
+    area_c = area - mean_area
+  )
+
+cat("Number of observations:", nrow(munich), "\n")
+cat("Number of districts:", nlevels(munich$district), "\n")
+cat("Mean rent:", round(mean(munich$rent, na.rm = TRUE), 2), "\n")
+cat("Mean apartment size:", round(mean_area, 2), "\n")
+```
+
+## 2.3 Descriptive statistics
+
+```{r descriptive}
+summary(munich %>% select(rent, area))
+
+district_n <- munich %>%
+  count(district, name = "n") %>%
+  arrange(n)
+
+summary(district_n$n)
+
+quantile(
+  district_n$n,
+  probs = c(0.25, 0.50, 0.75)
+)
+```
+
+## 2.4 Distribution of district sample sizes
+
+```{r sample-size-plot}
+ggplot(district_n, aes(x = n)) +
+  geom_histogram(
+    bins = 25,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of District Sample Sizes",
+    x = "Number of rental observations",
+    y = "Number of districts"
+  ) +
+  theme_minimal()
+```
+
+Unequal district sample sizes are important because estimates based on smaller samples generally contain more uncertainty.
+
+The hierarchical model accounts for this imbalance through partial pooling.
+
+# 3. Bayesian hierarchical model
+
+## 3.1 Model specification
+
+The main model is:
+
+\[
+Rent_{ij} = \alpha + \beta Area_{ij} + u_j + \epsilon_{ij}
+\]
+
+where:
+
+- \(Rent_{ij}\) represents the rent of apartment \(i\) in district \(j\).
+- \(\alpha\) is the overall intercept.
+- \(\beta\) represents the effect of apartment size.
+- \(u_j\) represents the district-specific effect.
+- \(\epsilon_{ij}\) represents residual variation.
+
+District effects are assumed to follow:
+
+\[
+u_j \sim N(0,\tau^2)
+\]
+
+The district-level standard deviation, \(\tau\), measures geographical variation in rental prices after controlling for apartment size.
+
+The residual distribution is:
+
+\[
+\epsilon_{ij} \sim N(0,\sigma^2)
+\]
+
+
+
+## 3.2 Specify priors
+
+```{r priors}
+
+rent_sd <- sd(munich$rent)
+area_sd <- sd(munich$area_c)
+rent_mean <- mean(munich$rent)
+
+intercept_sd <- 2 * rent_sd
+slope_sd <- 2 * rent_sd / area_sd
+sigma_sd <- rent_sd
+
+common_priors <- c(
+  brms::set_prior(
+    paste0("normal(", rent_mean, ", ", intercept_sd, ")"),
+    class = "Intercept"
+  ),
+  brms::set_prior(
+    paste0("normal(0, ", slope_sd, ")"),
+    class = "b",
+    coef = "area_c"
+  ),
+  brms::set_prior(
+    paste0("student_t(3, 0, ", sigma_sd, ")"),
+    class = "sigma"
+  )
+)
+
+prior_main <- c(
+  common_priors,
+  brms::set_prior(
+    paste0("normal(0, ", 0.5 * rent_sd, ")"),
+    class = "sd",
+    group = "district"
+  )
+)
+
+prior_narrow <- c(
+  common_priors,
+  brms::set_prior(
+    paste0("normal(0, ", 0.25 * rent_sd, ")"),
+    class = "sd",
+    group = "district"
+  )
+)
+
+prior_wide <- c(
+  common_priors,
+  brms::set_prior(
+    paste0("normal(0, ", rent_sd, ")"),
+    class = "sd",
+    group = "district"
+  )
+)
+
+print(prior_main)
+
+```
+```{r}
+
+# Alternative prior distributions for district-level variation
+
+# Half-Student-t prior
+prior_student_t <- c(
+  common_priors,
+  brms::set_prior(
+    paste0("student_t(3, 0, ", 0.5 * rent_sd, ")"),
+    class = "sd",
+    group = "district"
+  )
+)
+
+# Exponential prior
+prior_exponential <- c(
+  common_priors,
+  brms::set_prior(
+    paste0("exponential(", 1 / (0.5 * rent_sd), ")"),
+    class = "sd",
+    group = "district"
+  )
+)
+
+# Display alternative priors
+print(prior_student_t)
+print(prior_exponential)
+
+```
+
+
+
+## 3.3 Prior predictive checking
+
+
+These prior specifications allow us to investigate whether the estimated district-level variation depends strongly on assumptions about between-district variability.
+
+## 3.3 Prior predictive checking
+
+Before fitting the model, it is useful to investigate the implications of the prior assumptions.
+
+```{r prior-predictive}
+fit_prior <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_main,
+  sample_prior = "only",
+  chains = 4,
+  iter = 2000,
+  warmup = 1000,
+  cores = 4,
+  seed = 123,
+  refresh = 0
+)
+
+pp_check(
+  fit_prior,
+  ndraws = 100
+) +
+  labs(
+    title = "Prior Predictive Check"
+  )
+```
+
+The prior predictive distribution should generate plausible rental values. If it produces implausibly extreme values, the prior assumptions should be reconsidered.
+
+## 3.4 Could help you with report for priors
+### Justification for prior selection
+
+The priors were selected using the observed scale and characteristics of the rental dataset to establish reasonable and relatively broad prior distributions. The intention was to avoid imposing overly restrictive assumptions on the model parameters while still providing some regularisation.
+
+For the intercept, a normal prior was centred around the overall mean rental price, with a standard deviation equal to twice the observed standard deviation of rent. This was chosen because the apartment size variable was centred around its mean, making the intercept representative of expected rent for an average-sized apartment in a district with an average district effect. The relatively large standard deviation allows considerable uncertainty around this value.
+
+For the apartment size coefficient, a normal prior centred at zero was selected. This allows both positive and negative relationships between apartment size and rent rather than imposing a particular direction in advance. Its standard deviation was determined using the ratio of the standard deviations of rent and apartment size, multiplied by two, providing a scale appropriate for the relationship between the variables.
+
+For the residual standard deviation, a Student-t prior with three degrees of freedom was selected. The heavier tails of the Student-t distribution allow a greater possibility of larger residual variation compared with a normal distribution. Its scale was based on the observed standard deviation of rental prices.
+
+Finally, a half-normal prior was selected for the district-level standard deviation. Its scale was set to half the observed standard deviation of rent. This provides regularisation by placing greater prior probability on smaller district differences while still allowing substantial geographical variation. This was considered appropriate given the unequal district sample sizes, particularly because some districts contain very few rental observations.
+
+Overall, these priors were intended to be weakly informative rather than strongly restrictive. Their suitability was subsequently investigated through prior predictive checking and sensitivity analysis using alternative prior scales and distributions.
+
+### Justification for alternative prior specifications
+
+Although the original priors were selected using the observed characteristics of the rental dataset, Bayesian results can be influenced by the assumptions made before observing the data. Therefore, additional models were fitted to investigate the sensitivity of the results to alternative prior specifications.
+
+First, three half-normal prior scales were compared for the district-level standard deviation: narrow, moderate and wide. The narrow prior used a scale equal to one quarter of the observed standard deviation of rent, the moderate prior used half the observed standard deviation, and the wide prior used the full observed standard deviation. These specifications allowed us to investigate whether stronger or weaker regularisation would substantially change the estimated geographical variation.
+
+In addition to changing the prior scale, alternative prior distributions were also considered. A half-Student-t distribution with three degrees of freedom was examined because its heavier tails allow greater probability for larger district-level variation. An exponential distribution was also considered because it provides an alternative positive-valued prior with a different distributional shape.
+
+Comparing these specifications allows us to investigate whether the posterior estimates depend strongly on the assumptions made about district-level variation. If the resulting posterior estimates remain similar across different prior specifications, this provides evidence that the conclusions are relatively robust to prior choice. Conversely, substantial differences would suggest that the available data may provide limited information about certain parameters, making the results more dependent on the prior assumptions.
+
+
+# 4. Fit the main Bayesian model
+
+```{r main-model, cache=TRUE}
+fit_main <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_main,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 123,
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+  refresh = 0
+)
+
+saveRDS(fit_main, "fit_main.rds")
+```
+
+## 4.1 Model results
+
+```{r main-summary}
+summary(fit_main)
+```
+
+The coefficient for apartment size indicates the expected change in rent associated with a one-unit increase in apartment size, holding district effects constant.
+
+The district-level standard deviation indicates the extent of geographical variation in rents.
+
+# 5. Model diagnostics
+
+## 5.1 Convergence diagnostics
+
+```{r convergence}
+diagnostics <- posterior::summarise_draws(
+  posterior::as_draws_array(fit_main),
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+cat(
+  "Maximum R-hat:",
+  round(max(diagnostics$rhat, na.rm = TRUE), 3),
+  "\n"
+)
+
+cat(
+  "Minimum bulk ESS:",
+  round(min(diagnostics$ess_bulk, na.rm = TRUE), 1),
+  "\n"
+)
+
+cat(
+  "Minimum tail ESS:",
+  round(min(diagnostics$ess_tail, na.rm = TRUE), 1),
+  "\n"
+)
+
+np <- nuts_params(fit_main)
+
+cat(
+  "Number of divergences:",
+  sum(np$Value[np$Parameter == "divergent__"]),
+  "\n"
+)
+```
+
+R-hat values close to 1 indicate satisfactory convergence. Effective sample sizes should also be sufficiently large, and ideally there should be no divergent transitions.
+
+## 5.2 Posterior predictive checking
+
+```{r posterior-predictive}
+pp_check(
+  fit_main,
+  ndraws = 100
+) +
+  labs(
+    title = "Posterior Predictive Check: Rent Distribution"
+  )
+```
+
+The posterior predictive check assesses whether the fitted model can reproduce important features of the observed rental distribution.
+
+
+## 5.3 Trace plots for alpha and district-level variation
+
+```{r trace-plots, fig.height=8, fig.width=10}
+# 1. Extract posterior draws
+draws <- posterior::as_draws_df(fit_main)
+
+# 2. Create trace data with chain information
+trace_data <- draws %>%
+  mutate(
+    Iteration = row_number(),
+    Chain = factor(.chain)
+  ) %>%
+  select(
+    Iteration,
+    Chain,
+    alpha = b_Intercept,
+    tau = sd_district__Intercept
+  ) %>%
+  pivot_longer(
+    cols = c(alpha, tau),
+    names_to = "Parameter",
+    values_to = "Value"
+  ) %>%
+  mutate(
+    Plot = paste0(
+      "Chain ", Chain, " - ",
+      ifelse(Parameter == "alpha", "Alpha", "Tau")
+    )
+  )
+
+# 3. Plot all eight trace plots
+ggplot(
+  trace_data,
+  aes(x = Iteration, y = Value)
+) +
+  geom_line(
+    color = "steelblue",
+    linewidth = 0.3,
+    alpha = 0.8
+  ) +
+  facet_wrap(
+    ~ Plot,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  labs(
+    title = "MCMC Trace Plots",
+    subtitle = "Alpha and district-level variation across four chains",
+    x = "Iteration",
+    y = "Posterior value"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+```
+
+
+# 6. How large are rent differences across districts?
+
+## 6.1 Posterior district-level standard deviation
+
+The district-level standard deviation measures how much rental prices vary across districts after accounting for apartment size.
+
+```{r district-sd}
+sd_summary <- posterior_summary(
+  fit_main,
+  pars = "sd_district__Intercept"
+)
+
+sd_table <- as.data.frame(sd_summary) %>%
+  tibble::rownames_to_column("Parameter") %>%
+  select(
+    Parameter,
+    Estimate,
+    Est.Error,
+    Q2.5,
+    Q97.5
+  )
+
+kable(
+  sd_table,
+  digits = 3,
+  caption = "Posterior Estimate of District-Level Standard Deviation"
+)
+```
+
+A larger posterior standard deviation indicates greater geographical variation in rental prices.
+
+The 95% credible interval represents uncertainty surrounding this estimate.
+
+## 6.2 Posterior fixed effects
+
+```{r fixed-effects}
+fixed_summary <- posterior_summary(
+  fit_main,
+  pars = c(
+    "b_Intercept",
+    "b_area_c",
+    "sigma"
+  )
+)
+
+fixed_table <- as.data.frame(fixed_summary) %>%
+  tibble::rownames_to_column("Parameter")
+
+kable(
+  fixed_table,
+  digits = 3,
+  caption = "Posterior Summary of Main Model Parameters"
+)
+```
+
+The coefficient for apartment size indicates how expected rent changes with apartment size, holding district effects constant.
+
+# 7. Prior sensitivity analysis
+
+Bayesian estimates can depend on the prior distributions specified for model parameters.
+
+To investigate this, three models are compared:
+
+- Narrow prior: stronger regularisation of district variation.
+- Moderate prior: intermediate regularisation.
+- Wide prior: allows greater district-level variation.
+
+## 7.1 Fit alternative models
+
+```{r sensitivity-models, cache=TRUE}
+fit_small <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_narrow,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 456,
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+  refresh = 0
+)
+
+fit_large <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_wide,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 789,
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+  refresh = 0
+)
+
+saveRDS(fit_small, "fit_small.rds")
+saveRDS(fit_large, "fit_large.rds")
+```
+
+
+```{r}
+
+# Model using the Half-Student-t prior
+fit_student_t <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_student_t,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 234,
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+  refresh = 0
+)
+
+# Model using the Exponential prior
+fit_exponential <- brm(
+  rent ~ area_c + (1 | district),
+  data = munich,
+  family = gaussian(),
+  prior = prior_exponential,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 345,
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+  refresh = 0
+)
+
+# Save alternative models
+saveRDS(fit_student_t, "fit_student_t.rds")
+saveRDS(fit_exponential, "fit_exponential.rds")
+
+```
+
+## 7.2 Compare posterior district-level variation
+
+```{r prior-comparison}
+get_sd_summary <- function(model, model_name) {
+
+  result <- posterior_summary(
+    model,
+    pars = "sd_district__Intercept"
+  )
+
+  data.frame(
+    Model = model_name,
+    Estimate = result[1, "Estimate"],
+    Q2.5 = result[1, "Q2.5"],
+    Q97.5 = result[1, "Q97.5"]
+  )
+}
+
+prior_comparison <- bind_rows(
+  get_sd_summary(fit_small, "Narrow prior"),
+  get_sd_summary(fit_main, "Moderate prior"),
+  get_sd_summary(fit_large, "Wide prior")
+)
+
+kable(
+  prior_comparison,
+  digits = 3,
+  caption = "Posterior District-Level SD Under Alternative Priors"
+)
+```
+
+This table allows us to examine whether the estimated geographical variation changes substantially under different prior assumptions.
+
+Large differences may indicate that the available data do not strongly identify the district-level standard deviation.
+
+```{r}
+
+# Compare different prior distributions
+
+prior_family_comparison <- bind_rows(
+  get_sd_summary(fit_main, "Half-Normal"),
+  get_sd_summary(fit_student_t, "Half-Student-t"),
+  get_sd_summary(fit_exponential, "Exponential")
+)
+
+kable(
+  prior_family_comparison,
+  digits = 3,
+  caption = "Posterior District-Level SD Under Different Prior Distributions"
+)
+
+```
+
+
+## 7.3 Check convergence of alternative models
+
+```{r sensitivity-diagnostics}
+check_diagnostics <- function(model, model_name) {
+
+  draws <- posterior::as_draws_array(model)
+
+  diagnostics <- posterior::summarise_draws(
+    draws,
+    "rhat",
+    "ess_bulk",
+    "ess_tail"
+  )
+
+  np <- nuts_params(model)
+
+  data.frame(
+    Model = model_name,
+    Max_Rhat = max(diagnostics$rhat, na.rm = TRUE),
+    Min_Bulk_ESS = min(diagnostics$ess_bulk, na.rm = TRUE),
+    Min_Tail_ESS = min(diagnostics$ess_tail, na.rm = TRUE),
+    Divergences = sum(
+      np$Value[np$Parameter == "divergent__"]
+    )
+  )
+}
+
+diagnostic_comparison <- bind_rows(
+  check_diagnostics(fit_small, "Narrow prior"),
+  check_diagnostics(fit_main, "Moderate prior"),
+  check_diagnostics(fit_large, "Wide prior")
+)
+
+kable(
+  diagnostic_comparison,
+  digits = 2,
+  caption = "Convergence Diagnostics Across Prior Specifications"
+)
+```
+
+All models should be checked for convergence before interpreting differences in posterior estimates.
+
+```{r}
+
+
+diagnostic_comparison <- bind_rows(
+  check_diagnostics(fit_small, "Narrow Half-Normal"),
+  check_diagnostics(fit_main, "Moderate Half-Normal"),
+  check_diagnostics(fit_large, "Wide Half-Normal"),
+  check_diagnostics(fit_student_t, "Half-Student-t"),
+  check_diagnostics(fit_exponential, "Exponential")
+)
+
+kable(
+  diagnostic_comparison,
+  digits = 2,
+  caption = "Convergence Diagnostics Across Prior Specifications"
+)
+
+
+```
+
+
+## 7.4 Extract district effects under alternative priors
+
+```{r prior-effect-comparison}
+get_district_means <- function(model, column_name) {
+
+  model %>%
+    spread_draws(r_district[district, Intercept]) %>%
+    group_by(district) %>%
+    summarise(
+      estimate = mean(r_district),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      district = as.character(district)
+    ) %>%
+    rename(!!column_name := estimate)
+}
+
+effects_narrow <- get_district_means(
+  fit_small,
+  "narrow"
+)
+
+effects_moderate <- get_district_means(
+  fit_main,
+  "moderate"
+)
+
+effects_wide <- get_district_means(
+  fit_large,
+  "wide"
+)
+
+effects_student_t <- get_district_means(
+  fit_student_t,
+  "student_t"
+)
+
+effects_exponential <- get_district_means(
+  fit_exponential,
+  "exponential"
+)
+
+# Combine all five prior specifications
+all_prior_effects <- effects_narrow %>%
+  left_join(effects_moderate, by = "district") %>%
+  left_join(effects_wide, by = "district") %>%
+  left_join(effects_student_t, by = "district") %>%
+  left_join(effects_exponential, by = "district")
+
+head(all_prior_effects)
+```
+
+## 7.5 Visualise prior sensitivity
+
+```{r}
+
+all_prior_effects_long <- all_prior_effects %>%
+  pivot_longer(
+    cols = c(
+      narrow, moderate, wide,
+      student_t, exponential
+    ),
+    names_to = "prior",
+    values_to = "district_effect"
+  )
+
+ggplot(
+  all_prior_effects_long,
+  aes(
+    x = district,
+    y = district_effect,
+    color = prior
+  )
+) +
+  geom_point(
+    position = position_dodge(width = 0.6),
+    size = 1.3
+  ) +
+  coord_flip() +
+  labs(
+    title = "District Effects Under Five Prior Specifications",
+    x = "District",
+    y = "Posterior Mean District Effect",
+    color = "Prior"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank()
+  )
+```
+
+# 8. Investigating shrinkage across districts
+
+## 8.1 Understanding shrinkage
+
+In a hierarchical Bayesian model, district-specific estimates are informed by both their own observations and information from the overall population.
+
+This process is known as partial pooling.
+
+Districts with larger sample sizes generally provide more information about their individual effects.
+
+Districts with fewer observations generally have greater uncertainty, meaning their estimates may be pulled more strongly towards the overall district average.
+
+## 8.2 Calculate adjusted unpooled district effects
+
+To compare unpooled and hierarchical estimates fairly, both estimates should account for apartment size.
+
+The following calculation adjusts observed rents to the average apartment size using the estimated common apartment-size coefficient.
+
+```{r raw-effects}
+beta_area <- fixef(fit_main)["area_c", "Estimate"]
+
+adjusted_data <- munich %>%
+  mutate(
+    adjusted_rent = rent - beta_area * area_c
+  )
+
+grand_adjusted_mean <- mean(
+  adjusted_data$adjusted_rent
+)
+
+raw_means <- adjusted_data %>%
+  group_by(district) %>%
+  summarise(
+    raw_mean = mean(adjusted_rent),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    raw_effect = raw_mean - grand_adjusted_mean,
+    district = as.character(district)
+  )
+```
+
+These are approximate unpooled, area-adjusted district effects. They are not fully Bayesian unpooled estimates.
+
+## 8.3 Extract posterior district effects
+
+```{r posterior-effects}
+district_effects <- fit_main %>%
+  spread_draws(r_district[district, Intercept]) %>%
+  mutate(
+    district = as.character(district)
+  ) %>%
+  group_by(district) %>%
+  summarise(
+    post_mean = mean(r_district),
+    post_low = quantile(r_district, 0.025),
+    post_high = quantile(r_district, 0.975),
+    .groups = "drop"
+  )
+```
+
+## 8.4 Combine district estimates and sample sizes
+
+```{r combine-effects}
+district_info <- district_n %>%
+  mutate(
+    district = as.character(district)
+  )
+
+plot_data <- district_effects %>%
+  left_join(raw_means, by = "district") %>%
+  left_join(district_info, by = "district") %>%
+  arrange(n) %>%
+  mutate(
+    district = factor(
+      district,
+      levels = unique(district)
+    ),
+    size_group = case_when(
+      ntile(n, 4) == 1 ~ "Bottom quartile",
+      ntile(n, 4) == 4 ~ "Top quartile",
+      TRUE ~ "Middle"
+    ),
+    size_group = factor(
+      size_group,
+      levels = c(
+        "Top quartile",
+        "Middle",
+        "Bottom quartile"
+      )
+    )
+  )
+
+head(plot_data)
+```
+
+## 8.5 Visualise shrinkage
+
+```{r shrinkage-plot, fig.height=12}
+ggplot(
+  plot_data,
+  aes(
+    y = district,
+    color = size_group
+  )
+) +
+
+  geom_segment(
+    aes(
+      x = post_low,
+      xend = post_high,
+      yend = district
+    ),
+    linewidth = 0.35,
+    alpha = 0.8
+  ) +
+
+  geom_point(
+    aes(x = post_mean),
+    size = 1.2
+  ) +
+
+  geom_point(
+    aes(x = raw_effect),
+    shape = 17,
+    size = 1.1,
+    color = "red",
+    alpha = 0.7
+  ) +
+
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "gray40"
+  ) +
+
+  scale_color_manual(
+    values = c(
+      "Top quartile" = "gray30",
+      "Middle" = "steelblue",
+      "Bottom quartile" = "darkorange"
+    )
+  ) +
+
+  labs(
+    title = "Shrinkage of District-Level Rent Effects",
+    subtitle = paste(
+      "Posterior means and 95% credible intervals;",
+      "red triangles represent unpooled adjusted estimates"
+    ),
+    x = "District effect on rent (deviation from overall average)",
+    y = NULL,
+    color = "District size",
+    caption = paste(
+      "Districts are ordered by sample size.",
+      "Smaller districts may experience greater shrinkage."
+    )
+  ) +
+
+  theme_minimal(base_size = 9) +
+
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid.major.y = element_blank()
+  )
+```
+
+The red triangles represent unpooled adjusted estimates, while the coloured points represent posterior means.
+
+The horizontal intervals represent 95% credible intervals.
+
+The distance between the red triangles and posterior means provides a visual indication of shrinkage.
+
+# 9. Quantifying the amount of shrinkage
+
+## 9.1 Calculate absolute shrinkage
+
+Absolute shrinkage is defined as:
+
+\[
+Shrinkage_j =
+|RawEffect_j - PosteriorMean_j|
+\]
+
+It measures the absolute adjustment between the unpooled adjusted district estimate and the hierarchical posterior estimate.
+
+```{r shrinkage-calculation}
+shrinkage_data <- plot_data %>%
+  mutate(
+    shrinkage = abs(raw_effect - post_mean)
+  )
+
+head(shrinkage_data)
+```
+
+## 9.2 Compare shrinkage by district size
+
+```{r shrinkage-summary}
+shrinkage_summary <- shrinkage_data %>%
+  group_by(size_group) %>%
+  summarise(
+    number_of_districts = n(),
+    median_sample_size = median(n),
+    mean_shrinkage = mean(shrinkage),
+    median_shrinkage = median(shrinkage),
+    .groups = "drop"
+  ) %>%
+  arrange(median_sample_size)
+
+kable(
+  shrinkage_summary,
+  digits = 3,
+  caption = "Absolute Shrinkage by District Sample Size"
+)
+```
+
+This table directly addresses the second research question.
+
+If bottom-quartile districts exhibit greater average shrinkage than top-quartile districts, this suggests that smaller districts experience larger adjustments towards the overall average.
+
+## 9.3 Visualise shrinkage against sample size
+
+```{r shrinkage-size-plot}
+ggplot(
+  shrinkage_data,
+  aes(
+    x = n,
+    y = shrinkage
+  )
+) +
+
+  geom_point(
+    color = "darkorange",
+    alpha = 0.65,
+    size = 2
+  ) +
+
+  geom_smooth(
+    method = "loess",
+    se = TRUE,
+    color = "steelblue"
+  ) +
+
+  labs(
+    title = "Relationship Between District Size and Shrinkage",
+    subtitle = "Absolute difference between unpooled and posterior estimates",
+    x = "Number of rental observations in district",
+    y = "Absolute shrinkage"
+  ) +
+
+  theme_minimal()
+```
+
+## 9.4 Test the relationship statistically
+
+```{r shrinkage-correlation}
+cor.test(
+  shrinkage_data$n,
+  shrinkage_data$shrinkage,
+  method = "spearman",
+  exact = FALSE
+)
+```
+
+A negative correlation indicates that districts with smaller samples tend to experience greater absolute shrinkage.
+
+This is an association and should not be interpreted as a causal relationship.
+
+
+# 10. Sensitivity of district effects to prior choice
+
+The previous analysis examined whether the overall district-level standard deviation changes under alternative prior specifications.
+
+It is also important to investigate whether individual district estimates are sensitive to prior choice.
+
+If estimates for smaller districts change substantially between prior specifications, this may indicate that the available data provide limited information about their individual effects.
+
+## 10.1 Compare district effects under different priors
+
+```{r prior-sensitivity}
+sensitivity <- district_info %>%
+  left_join(effects_narrow, by = "district") %>%
+  left_join(effects_moderate, by = "district") %>%
+  left_join(effects_wide, by = "district") %>%
+  mutate(
+    narrow_wide_difference = abs(narrow - wide),
+    narrow_moderate_difference = abs(narrow - moderate),
+    moderate_wide_difference = abs(moderate - wide)
+  )
+
+head(sensitivity)
+```
+
+## 10.2 Visualise prior sensitivity
+
+
+```{r sensitivity-plot}
+ggplot(
+  sensitivity,
+  aes(
+    x = n,
+    y = narrow_wide_difference
+  )
+) +
+
+  geom_point(
+    color = "darkorange",
+    alpha = 0.65,
+    size = 2
+  ) +
+
+  geom_smooth(
+    method = "loess",
+    se = TRUE,
+    color = "steelblue"
+  ) +
+
+  labs(
+    title = "Sensitivity of District Effects to Prior Choice",
+    subtitle = "Absolute difference between narrow-prior and wide-prior estimates",
+    x = "District sample size",
+    y = "Absolute posterior difference"
+  ) +
+
+  theme_minimal()
+```
+
+
+The graph examines whether smaller districts exhibit greater sensitivity to prior assumptions.
+
+## 10.3 Statistical association
+
+
+```{r sensitivity-correlation}
+cor.test(
+  sensitivity$n,
+  sensitivity$narrow_wide_difference,
+  method = "spearman",
+  exact = FALSE
+)
+```
+
+
+A negative correlation indicates that smaller districts tend to have greater differences between their posterior estimates under the narrow and wide priors.
+
+This suggests that estimates for smaller districts may be more sensitive to prior assumptions.
+
+However, this association alone does not establish that prior sensitivity is caused by sample size.
+
+# 11. Discussion
+
+This project investigates geographical variation in Munich rental prices using Bayesian hierarchical modelling.
+
+Two main questions were considered.
+
+First, the posterior district-level standard deviation provides an estimate of between-district variation after controlling for apartment size.
+
+A larger posterior standard deviation indicates greater geographical heterogeneity, while a smaller value suggests that district-specific rental effects are more similar.
+
+Second, the shrinkage analysis examines how district-specific estimates are adjusted towards the overall average.
+
+The comparison between unpooled adjusted estimates and posterior district effects illustrates the partial pooling mechanism.
+
+Districts with smaller sample sizes generally contain less information about their individual effects. Consequently, their estimates may be more strongly influenced by the overall population distribution.
+
+In contrast, estimates from districts with larger samples are generally more strongly informed by their own observations.
+
+The prior sensitivity analysis provides an additional assessment of the robustness of the results.
+
+If the estimated district-level standard deviation or individual district effects change substantially under alternative priors, this suggests that the findings may be sensitive to prior assumptions.
+
+The results should therefore be interpreted alongside model convergence diagnostics and posterior predictive checks.
+
+## 11.1 Limitations
+
+Several limitations should be considered when interpreting the findings.
+
+1. The analysis controls for apartment size but does not account for all possible apartment characteristics.
+2. The Gaussian likelihood assumes normally distributed residuals, which should be assessed using posterior predictive checks.
+3. Districts with relatively few observations may have substantial uncertainty surrounding their estimated effects.
+4. Prior specifications can influence estimates of between-district variation, particularly when the data provide limited information.
+5. The comparison between unpooled adjusted means and posterior estimates is approximate because the unpooled estimates do not incorporate the same uncertainty structure as the hierarchical model.
+
+These limitations should be considered when interpreting geographical differences in rental prices.
+
+# 12. Conclusion
+
+This project uses Bayesian hierarchical modelling to investigate differences in rental prices across Munich districts.
+
+The hierarchical model allows district-specific effects to vary while sharing information across districts through partial pooling.
+
+The posterior district-level standard deviation quantifies the extent of geographical variation in rental prices after controlling for apartment size.
+
+The shrinkage analysis investigates how district-specific estimates are adjusted towards the overall average, particularly for districts with relatively few observations.
+
+The prior sensitivity analysis further examines whether the estimated geographical differences depend on assumptions about between-district variability.
+
+Overall, the analysis demonstrates the usefulness of Bayesian hierarchical modelling when estimating geographical differences using data with unequal district sample sizes.
+
+The final conclusions should be based on the estimated posterior distributions, credible intervals, model diagnostics and shrinkage summaries rather than on point estimates alone.
+
+
